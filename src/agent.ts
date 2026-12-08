@@ -270,11 +270,24 @@ When replying in Slack, use the channel and thread_ts provided above.`;
   };
 }
 
+/**
+ * For agents acting on a thread reply: tells them who started the thread, so a ticket filed on
+ * someone's behalf ("can you file this?") credits that person rather than the one asking.
+ */
+function reporterAttributionSection(originalReporterId: string | undefined, userId: string): string {
+  if (!originalReporterId || originalReporterId === userId) return "";
+  return `
+Original reporter (started the thread): <@${originalReporterId}>
+Attribution: if you create a ticket for what the original reporter raised, look them up with slack_get_user_info and credit them in reporterInfo, not <@${userId}>. When <@${userId}> only asked you to file it, end reporterInfo with ", filed at the request of <their name>". Credit <@${userId}> only for new feedback they raised themselves.`;
+}
+
 // ---------------------------------------------------------------------------
 // Orphan Thread Triage
 // ---------------------------------------------------------------------------
 
 export interface OrphanThreadInput {
+  /** Slack user ID of whoever started the thread. */
+  originalReporterId?: string;
   replyText: string;
   userId: string;
   channel: string;
@@ -296,7 +309,7 @@ export async function triageOrphanThreadReply(input: OrphanThreadInput): Promise
   const prompt = `Analyze this thread reply and decide what to do:
 
 User ID: ${input.userId}
-Latest Reply: "${input.replyText}"
+Latest Reply: "${input.replyText}"${reporterAttributionSection(input.originalReporterId, input.userId)}
 Slack Message Link: ${input.slackMessageUrl}
 Slack Channel: ${input.channel}
 Slack Thread TS (for replying): ${input.threadTs}${imageUrlSection(
@@ -411,6 +424,8 @@ ${actionInstruction}`;
 // ---------------------------------------------------------------------------
 
 export interface DeferredFollowupInput {
+  /** Slack user ID of whoever started the thread. */
+  originalReporterId?: string;
   replyText: string;
   userId: string;
   channel: string;
@@ -435,7 +450,7 @@ Original message that was deferred: "${input.originalContext || "(not available)
 
 New reply:
 User ID: ${input.userId}
-Reply text: "${input.replyText}"
+Reply text: "${input.replyText}"${reporterAttributionSection(input.originalReporterId, input.userId)}
 Slack Channel: ${input.channel}
 Slack Thread TS: ${input.threadTs}${imageUrlSection(input.imageUrls, "Image URLs (already uploaded to Linear CDN)")}
 
@@ -482,6 +497,8 @@ Analyze this reply:
 // ---------------------------------------------------------------------------
 
 export interface DirectCommandInput {
+  /** Slack user ID of whoever started the thread. */
+  originalReporterId?: string;
   commandText: string;
   userId: string;
   channel: string;
@@ -505,7 +522,7 @@ export async function handleDirectCommand(input: DirectCommandInput): Promise<Di
   const prompt = `You received a direct command via @mention.
 
 User ID: ${input.userId}
-Command: "${input.commandText}"
+Command: "${input.commandText}"${reporterAttributionSection(input.originalReporterId, input.userId)}
 Slack Channel: ${input.channel}
 Slack Thread TS (for replying): ${input.threadTs}
 ${ticketContextSection}${imageUrlSection(input.imageUrls, "Image URLs (already uploaded to Linear CDN)")}

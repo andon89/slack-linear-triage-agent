@@ -142,7 +142,7 @@ export function createTools(recorder: RunRecorder) {
       ),
       description: z.string().describe("Issue description in Markdown"),
       priority,
-      reporterInfo: z.string().describe('Reporter attribution, e.g. "Jane Doe (jane@example.com)"'),
+      reporterInfo: z.string().describe('Who raised the issue (usually whoever started the Slack thread), not whoever asked you to file it, e.g. "Jane Doe (jane@example.com)"'),
     }),
     run: async ({ title, description, priority, reporterInfo }) => {
       const { linear, linearTeamId, linearProjectId } = requireDeps();
