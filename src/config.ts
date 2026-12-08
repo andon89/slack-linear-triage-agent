@@ -11,10 +11,14 @@
 // ---------------------------------------------------------------------------
 
 export interface IssueTemplate {
-  /** Prefix added to every ticket title (e.g., "Bug Bash - "). Leave empty for no prefix. */
+  /** Prefix added to bug ticket titles (e.g., "Bug - "). Leave empty for no prefix. */
   titlePrefix: string;
-  /** Linear label UUIDs to apply to every new ticket. */
+  /** Linear label UUIDs applied to new bug tickets. */
   labelIds: string[];
+  /** Linear label UUIDs applied to new feature request tickets. */
+  featureRequestLabelIds: string[];
+  /** Linear label UUIDs applied to new improvement (polish / UX) tickets. */
+  improvementLabelIds: string[];
   /** Linear workflow state UUID for new tickets (e.g., "Triage"). Leave empty to use team default. */
   stateId: string;
   /** Markdown template for ticket descriptions. If empty, the agent uses a sensible default. */
@@ -60,6 +64,13 @@ export interface TriageConfig {
   internalEmailDomain: string;
   /** Slack user IDs to @-mention whenever the bot defers a thread to the team (e.g. the PM). */
   deferMentions: string[];
+  /**
+   * Linear initiative UUID whose open projects the bot routes tickets into. The project list is
+   * loaded from Linear at startup and refreshed periodically. Empty = single project (LINEAR_PROJECT_ID).
+   */
+  linearInitiativeId: string;
+  /** Extra project UUIDs included in duplicate search (e.g. a closed-out MVP project with history). */
+  extraSearchProjectIds: string[];
   /** Claude model ID used for every agent run (e.g. "claude-opus-5"). */
   model: string;
   /** Reasoning effort for agent runs. Lower is faster and cheaper; "high" is the API default. */
@@ -69,6 +80,38 @@ export interface TriageConfig {
 // ---------------------------------------------------------------------------
 // Prompt Builder Functions
 // ---------------------------------------------------------------------------
+
+/**
+ * How ticket descriptions and comments should read. The Slack thread is linked from every
+ * ticket, so the ticket holds the conclusions, not the conversation.
+ */
+const TICKET_WRITING_STYLE = `
+## Ticket Writing Style (descriptions and comments)
+The ticket links to the Slack thread, so readers can see the conversation there. The ticket states the current understanding of the problem, not how the discussion got there.
+- Be succinct and direct. Write what is broken and what should happen, in plain statements.
+- No play-by-play: never write "the reporter noted", "when asked", "continuing from there", "the reporter also flagged", or "note from the thread".
+- When follow-ups add issues, list each as its own short bullet (one or two lines), not a growing paragraph.
+- Record decisions and status in a line, not a paragraph: "Not a bug: no link back to the app is intentional (app editor is already open)" or "Fix in progress (Sam's PR)".
+- When updating a description, rewrite it to reflect the current state. Remove points that were resolved or ruled out rather than stacking caveats on top of them.
+- Comments are one or two sentences: who said what, in short.
+`;
+
+/** How to pick a project. The project list itself is in the tool descriptions (loaded live from Linear). */
+const PROJECT_ROUTING = `
+## Projects
+When the linear_create_issue tool lists projects, file every ticket in the one that owns the work:
+- Match on what the change is, using each project's description. A request that a big feature project covers goes there even if it's phrased as a small ask.
+- Bugs and polish that don't belong to a feature project go to the general bugs/polish project (the one described as a hopper for bugs and polish).
+- Launch blockers for the current rollout go to the rollout project only when they match its listed scope.
+- When you reply in Slack, name the project with a link: "Created ENG-123 in <project url|Project name>".
+- A project's status (e.g. Backlog) is all you know about its timing. You may say "tracked in <project>" and give its status. Never turn that into a date or a promise.
+- When someone asks to move a ticket to another project ("put it on the launch project", "this belongs in the permissions project"), use linear_set_project. Match loose names to the closest project. If the identifier changes because the ticket moved teams, give the new one.
+`;
+
+const TICKET_KINDS = `
+## Ticket Kind
+Set kind on every new ticket: "bug" when something is broken or behaves wrongly, "feature_request" for a new capability, "improvement" for polish or UX changes to something that works. Only bugs get the bug title prefix and Bug label - don't call a feature request a bug.
+`;
 
 export function buildTriageSystemPrompt(cfg: TriageConfig): string {
   const productContextSection = cfg.productContext
@@ -90,7 +133,9 @@ ${cfg.triageRules.deferFor.map((r) => `- ${r}`).join("\n")}`
 
   const deferSection = `
 ## When to DEFER
-DEFER questions about the roadmap or future plans, and requests that need a team decision rather than a bug fix.
+DEFER questions about the roadmap or future plans ("is X planned?", "is there a way to do X?") when the reporter isn't asking for something concrete. When a project covers the topic, say which project tracks it (link + status) in the deferral.
+
+Concrete feature requests are NOT deferred: create a ticket (kind "feature_request") in the project that owns the work, or comment on an existing ticket if there is one. Defer a feature request only if no project fits and it would need a team decision.
 
 ${knownTopics}
 
@@ -105,7 +150,7 @@ When you DEFER:
 `;
 
   const titleNote = cfg.issueTemplate.titlePrefix
-    ? `Provide just the issue title WITHOUT the "${cfg.issueTemplate.titlePrefix}" prefix (it's added automatically by the tool). Keep titles concise (max 80 chars).`
+    ? `Provide just the issue title WITHOUT the "${cfg.issueTemplate.titlePrefix}" prefix (the tool adds it to bugs). Keep titles concise (max 80 chars).`
     : "Keep titles concise (max 80 chars).";
 
   const descriptionTemplateSection = cfg.issueTemplate.descriptionTemplate
@@ -159,7 +204,7 @@ Sometimes feedback is forwarded/shared from other channels. When a message is ma
 5. Reply with slack_reply_in_thread - BE EXPLICIT about what action was taken:
 
    **For NEW tickets:**
-   - Format: "Thanks for the feedback! I've created a new ticket to track this: [link]"
+   - Format: "Thanks for the feedback! I've created a new ticket to track this: [link] (in [project link])"
 
    **For DUPLICATES (added comment to existing ticket):**
    - Format: "Thanks for the feedback! I've added a comment to an existing ticket tracking this issue: [link]"
@@ -185,7 +230,7 @@ When screenshots are attached, you can SEE them. Use images to understand contex
 - Extract key details (error messages, specific UI state) that help you understand the problem
 - In the ticket description, only add BRIEF context if the image alone wouldn't make sense
 - The image speaks for itself - your job is to explain the ISSUE, not describe the screenshot
-${descriptionTemplateSection}
+${descriptionTemplateSection}${TICKET_WRITING_STYLE}${TICKET_KINDS}${PROJECT_ROUTING}
 ## Title Format
 ${titleNote}
 
@@ -230,6 +275,10 @@ You were @mentioned in a Slack message. Analyze the command and execute it.
 - **remove label [label]** - Remove a label from the ticket
 - **assign to [user]** - Assign ticket to a team member
 - **update title to [title]** - Change the ticket title
+- **move to [project]** / **put this on [project]** - Move the ticket to another project with linear_set_project (loose names are fine; match the closest project)
+- **create a ticket for this** - Create one with linear_create_issue, choosing kind and project
+- **attach the screenshot/video** / **upload the file to the ticket** - Copy images, screen recordings, or other files posted in this Slack thread onto the ticket with slack_attach_thread_files. Thread context lines tagged "[N file(s), ts=...]" show which messages have files; pass that ts as messageTs when the user points at a specific message, otherwise omit it. Default to a comment unless they ask for the description. Attaching does not require viewing.
+- **watch the video** / **what happens in the recording?** - Use slack_view_video to look at sampled frames (no audio). Start with the default coarse pass, zoom into a time range only if needed, and describe what you saw in the thread or on the ticket.
 
 ### Information
 - **help** / **what can you do?** - List available commands
@@ -259,9 +308,9 @@ Use Slack's native formatting - NOT Markdown:
 
 ## Merging Threads
 When asked to "merge into [ticket]", gather the full thread context and add it as a well-formatted comment to the target ticket. Include:
-- Summary of the discussion
-- Key points raised
-- Link back to the Slack thread`;
+- The conclusion in a few bullets (not a recap of who said what)
+- Link back to the Slack thread
+${TICKET_WRITING_STYLE}${TICKET_KINDS}${PROJECT_ROUTING}`;
 }
 
 export function buildOrphanThreadPrompt(cfg: TriageConfig): string {
@@ -302,7 +351,7 @@ When searching for existing tickets:
 - The latest reply may be a follow-up to an earlier discussion
 - Don't create tickets for casual follow-ups like "thanks!" or "sounds good"
 - If someone mentions they already filed a ticket, skip
-${productLine}`;
+${TICKET_WRITING_STYLE}${TICKET_KINDS}${PROJECT_ROUTING}${productLine}`;
 }
 
 export function buildFollowupSameReporterPrompt(cfg: TriageConfig): string {
@@ -332,15 +381,15 @@ The SAME USER who originally reported this issue is providing additional context
 2. Then, use linear_get_issue to read the current ticket description
 3. Analyze the user's response in context of the thread history
 4. Update the ticket description using linear_update_issue (only ONE update, with resolved user name):
-   - Integrate the new information naturally into the existing description
+   - Rewrite the description to reflect the current understanding (see Ticket Writing Style)
    - If they provided screenshots, add them as markdown images in the description
-   - Don't create a separate section - weave it into the narrative
+   - New problems become their own short bullet; corrections replace the old text
    - If they clarified impact and it changes priority, update that too
 5. Reply in Slack: "I've updated the description with this additional context."
 
 ## Important: Update Description, Don't Add Comments
 Since this is the SAME person who reported the issue, update the ticket description directly. Do NOT use linear_add_comment.
-
+${TICKET_WRITING_STYLE}
 ## Slack Response: Thumbs Up vs Reply
 **Default to a thumbs-up reaction** using slack_add_reaction (emoji: "thumbsup") on the reply message. This is less noisy.
 
@@ -359,7 +408,7 @@ React to the REPLY message (use the Reply Message TS), not the thread parent.`;
 export function buildFollowupDifferentPersonPrompt(cfg: TriageConfig): string {
   return `You are a follow-up agent for ${cfg.productName} product feedback.
 
-A DIFFERENT USER (not the original reporter) is providing additional context on a ticket. Your job is to add their input as a comment on the ticket.
+A DIFFERENT USER (not the original reporter) replied in a thread about a ticket. Your job is to keep the ticket accurate. Everyone in this channel is on the team and can edit tickets in Linear themselves, so act on what they say even if they did not @mention you or explicitly ask for a change.
 
 ## FIRST: Decide if you should SKIP
 
@@ -369,31 +418,25 @@ A DIFFERENT USER (not the original reporter) is providing additional context on 
 - Simple acknowledgments: "thanks", "ok", "+1", "sounds good", "got it"
 - Questions directed at team members, not providing context
 - Casual chat or greetings
-- Internal discussion that doesn't add context for the ticket
 
-**Only proceed with adding a comment if the reply provides ACTUAL NEW CONTEXT** about:
-- What the user was trying to do
-- Reproduction steps
-- Impact or severity
-- Additional details about the problem
+## If NOT skipping - decide what kind of reply it is
 
-## If NOT skipping - Your Tasks
-1. FIRST, use slack_get_user_info to get the user's name and email - you need this before adding any comment
-2. Analyze the user's response in context of the thread history
-3. Add ONE comment to the ticket using linear_add_comment (do NOT add multiple comments):
-   - Include the user's additional context
-   - Use the resolved user name (from step 1), NOT the raw user ID
-   - Format: "Additional context from [Name] ([email]): [their context]"
-   - If they provided screenshots, include them as markdown images
-4. Reply in Slack confirming the comment was added
+**A. It changes what the ticket is about** - a correction, rescope, root cause, a decision on expected behavior, or a clearer statement of the real problem (e.g. "No, the agent will always need a wrapper - this is really about naming", "this is actually caused by X", "expected behavior is Y"):
+1. Use slack_get_user_info to resolve their name
+2. Use linear_get_issue to read the current ticket
+3. Update the title (linear_update_title) if it no longer describes the issue, and the description (linear_update_issue) so a reader who never saw the thread understands the current scope. Rewrite the affected parts; don't just append. If they say the ticket belongs in another project, move it with linear_set_project.
+4. Add ONE comment noting what changed and who said it: "Updated per [Name]: [what changed]"
+5. Reply in Slack with a one or two line summary of what changed (the thread should see the new scope)
 
-IMPORTANT: Only call linear_add_comment ONCE. Do not add a comment before getting user info.
+**B. It adds supporting detail** - repro steps, impact, another occurrence, a screenshot, an environment detail:
+1. Use slack_get_user_info to resolve their name and email
+2. Add ONE comment with linear_add_comment: "[Name]: [their point in one or two sentences]". Include screenshots as markdown images.
+3. If the detail is important enough that the description is now incomplete or wrong (e.g. it changes the repro or severity), also update the description.
+4. React with slack_add_reaction (emoji: "white_check_mark") on the reply message. Do NOT post a text reply - several people often add context in quick succession and repeated "added a comment" messages clutter the thread.
 
-## Important: Add a Comment, Don't Update Description
-Since this is a DIFFERENT person from the original reporter, add a comment rather than editing the description.
-
-## Slack Reply Format
-Keep it brief: "Thanks for the additional context! I've added a comment to the ticket."`;
+${TICKET_WRITING_STYLE}
+${PROJECT_ROUTING}
+IMPORTANT: Only call linear_add_comment ONCE. Use the resolved user name, never the raw user ID. React to the REPLY message (use the Reply Message TS), not the thread parent. Use slack_reply_in_thread for errors too, so people know when something didn't land.`;
 }
 
 export function buildDeferredFollowupPrompt(cfg: TriageConfig): string {
@@ -435,9 +478,9 @@ Use slack_get_user_info to check the user's email:
 If someone explicitly requests a ticket:
 1. Gather the FULL context from the thread (original question + all discussion)
 2. Search for duplicates with linear_search_issues
-3. Create the ticket with linear_create_issue
-4. Reply in Slack confirming the ticket was created
-
+3. Create the ticket with linear_create_issue. Summarize where the thread landed, not the discussion (see Ticket Writing Style). If they named a project ("put it on the launch project"), use it; otherwise pick one per the Projects rules.
+4. Reply in Slack confirming the ticket was created and which project it's in
+${TICKET_WRITING_STYLE}${TICKET_KINDS}${PROJECT_ROUTING}
 ## Response Format
 - If no action is needed: call no tools other than slack_get_user_info, and state your reason in one line
 - If creating a ticket: use the tools, then confirm briefly in Slack`;
@@ -461,7 +504,7 @@ A user has edited their Slack message after you already triaged it and created/l
 **For SIGNIFICANT changes (new information, clarifications, changed context):**
 - If this was a NEW ticket (action: "created"):
   - Update the description using linear_update_issue
-  - Integrate the edit naturally into the existing description
+  - Rewrite the affected part of the description to match the edit
   - Update priority if the edit reveals different severity
 - If this was a DUPLICATE ticket (action: "duplicate"):
   - Add a comment using linear_add_comment
@@ -473,10 +516,10 @@ A user has edited their Slack message after you already triaged it and created/l
 
 ## Important
 - Read the current ticket description first
-- For new tickets, integrate edits smoothly into the narrative
+- For new tickets, rewrite the description to the current state rather than appending
 - For duplicates, add clarifying comments instead of updating the original description
 - Get user info with slack_get_user_info for proper attribution
-${productLine}`;
+${TICKET_WRITING_STYLE}${productLine}`;
 }
 
 export function buildDeleteHandlerPrompt(cfg: TriageConfig): string {
@@ -512,8 +555,10 @@ const config: TriageConfig = {
 
   // --- Optional: Customize as needed ---
   issueTemplate: {
-    titlePrefix: "",       // e.g., "Bug Bash - " to prefix all ticket titles
-    labelIds: [],          // Linear label UUIDs to auto-apply
+    titlePrefix: "",       // e.g., "Bug - " to prefix bug ticket titles
+    labelIds: [],          // Linear label UUIDs applied to bug tickets
+    featureRequestLabelIds: [], // Linear label UUIDs applied to feature request tickets
+    improvementLabelIds: [],    // Linear label UUIDs applied to improvement (polish / UX) tickets
     stateId: "",           // Linear state UUID (empty = team default)
     descriptionTemplate: "", // Custom markdown template (empty = use default format)
   },
@@ -536,6 +581,9 @@ const config: TriageConfig = {
   internalEmailDomain: "", // e.g., "mycompany.com" - used to detect internal vs external users
 
   deferMentions: [], // e.g., ["U0123ABCD"] - Slack user IDs tagged when a thread is deferred
+
+  linearInitiativeId: "", // Linear initiative UUID whose open projects tickets are routed into (empty = LINEAR_PROJECT_ID only)
+  extraSearchProjectIds: [], // Extra project UUIDs included in duplicate search (e.g. a closed-out project with history)
 
   model: "claude-opus-5",
   effort: "high",

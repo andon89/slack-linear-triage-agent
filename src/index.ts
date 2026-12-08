@@ -1,8 +1,32 @@
 import "./env.js";
 import { App, LogLevel } from "@slack/bolt";
 import { LinearClient } from "@linear/sdk";
-import { triageMessage, setDependencies, type TriageImage, type TriageAction, uploadImageToLinearCdn, handleThreadReply, triageOrphanThreadReply, handleDeferredFollowup, handleDirectCommand, handleMessageEdit, handleMessageDelete } from "./agent.js";
+import { resolveThreadState } from "./threadState.js";
+import { refreshProjectCatalog } from "./tools.js";
+import { triageMessage, setDependencies, type TriageImage, type TriageAction, type VideoRef, uploadImageToLinearCdn, handleThreadReply, triageOrphanThreadReply, handleDeferredFollowup, handleDirectCommand, handleMessageEdit, handleMessageDelete } from "./agent.js";
 import appConfig from "./config.js";
+
+type SlackFile = { name: string; mimetype: string; url_private: string };
+
+/**
+ * Re-host a message's screenshots on Linear's CDN (and keep the bytes so the agent can see them),
+ * and list its videos. Videos are not downloaded here; the agent fetches frames on demand.
+ */
+async function prepareMedia(files: SlackFile[] | undefined, messageTs: string): Promise<{ images: TriageImage[]; videos: VideoRef[] }> {
+  const images: TriageImage[] = [];
+  const videos: VideoRef[] = [];
+  for (const file of files ?? []) {
+    if (file.mimetype?.startsWith("image/")) {
+      const result = await uploadImageToLinearCdn(file.url_private, file.name, file.mimetype);
+      if (result) images.push({ url: result.url, base64: result.buffer.toString("base64"), contentType: result.contentType });
+    } else if (file.mimetype?.startsWith("video/")) {
+      videos.push({ name: file.name, messageTs });
+    }
+  }
+  if (images.length || videos.length) console.log(`Media: ${images.length} image(s) uploaded (with vision), ${videos.length} video(s) noted`);
+  return { images, videos };
+}
+
 
 // Configuration
 const config = {
@@ -184,13 +208,17 @@ async function fetchThreadContext(
   }
 }
 
-type ThreadMessage = { user?: string; text?: string; bot_id?: string };
+type ThreadMessage = { user?: string; text?: string; ts?: string; bot_id?: string; files?: unknown[] };
 
 // One line per message, tagged with the author's Slack ID so the agent can credit whoever
 // raised the issue rather than whoever asked it to file the ticket.
 function formatThreadMessages(messages: ThreadMessage[] = []): string {
   return messages
-    .map((m) => `[${m.bot_id ? "Bot" : m.user ? `<@${m.user}>` : "Unknown"}]: ${m.text || "(no text)"}`)
+    .map((m) => {
+      const author = m.bot_id ? "Bot" : m.user ? `<@${m.user}>` : "Unknown";
+      const fileCount = (m.files ?? []).length;
+      return `[${author}]${fileCount > 0 ? ` [${fileCount} file(s), ts=${m.ts}]` : ""}: ${m.text || "(no text)"}`;
+    })
     .join("\n");
 }
 
@@ -291,6 +319,43 @@ async function main(): Promise<void> {
   const botUserId = authResult.user_id;
   console.log(`Bot user ID: ${botUserId}`);
 
+  type ThreadInfo = NonNullable<ReturnType<typeof threadTicketMap.get>>;
+
+  /** Cached thread state, or rebuilt from the bot's own replies in Slack (e.g. after a restart). */
+  async function getThreadInfo(channel: string, threadTs: string): Promise<ThreadInfo | null> {
+    const cached = threadTicketMap.get(threadTs);
+    if (cached) return cached;
+    try {
+      const resolved = await resolveThreadState(app.client, channel, threadTs, botUserId!, appConfig.deferMentions);
+      if (!resolved) return null;
+      const info: ThreadInfo = { ...resolved, createdAt: Date.now() };
+      threadTicketMap.set(threadTs, info);
+      console.log(`Recovered thread ${threadTs} from Slack: ${info.isDeferred ? "DEFERRED" : `TRACKED (${info.ticketIdentifier})`}`);
+      return info;
+    } catch (error) {
+      console.error(`[Thread State] Could not read thread ${threadTs}:`, error);
+      return null;
+    }
+  }
+
+  /** Edit/delete lookup: falls back to the thread state when the message was triaged before a restart. */
+  async function getMessageTicketInfo(channel: string, messageTs: string, threadTs: string | undefined) {
+    const cached = messageTicketMap.get(messageTs);
+    if (cached) return cached;
+    // Only a thread root is a triaged report. Slack resolves a reply's ts to its whole thread,
+    // so without this an edited reply would be treated as an edit to the original report.
+    if (threadTs && threadTs !== messageTs) return undefined;
+    const thread = await getThreadInfo(channel, messageTs);
+    if (!thread) return undefined;
+    return {
+      ticketId: thread.ticketId,
+      ticketIdentifier: thread.ticketIdentifier,
+      createdAt: thread.createdAt,
+      wasTriaged: !thread.isDeferred,
+      action: (thread.isDeferred ? "deferred" : thread.isDuplicate ? "duplicate" : "created") as TriageAction,
+    };
+  }
+
   setDependencies({
     slack: app.client,
     linear: linearClient,
@@ -325,6 +390,10 @@ async function main(): Promise<void> {
   }
 
   await connectToLinearWithRetry();
+
+  // Ticket routing targets come from the Linear initiative; refresh so new projects are picked up.
+  await refreshProjectCatalog();
+  setInterval(() => void refreshProjectCatalog(), 30 * 60 * 1000).unref();
 
   // Recover missed messages from downtime (stateless - uses robot_face emoji as marker)
   async function recoverMissedMessages(): Promise<void> {
@@ -383,6 +452,8 @@ async function main(): Promise<void> {
 
     missedMessages.reverse();
     for (const msg of missedMessages) {
+      // Slack can also deliver the same message live after reconnecting; mark it so that copy is skipped
+      if (msg.ts) processedMessages.add(msg.ts);
       messageQueue.push({
         type: "new",
         data: {
@@ -474,26 +545,7 @@ async function main(): Promise<void> {
       }
     }
 
-    const images: TriageImage[] = [];
-    if (msg.files && msg.files.length > 0) {
-      for (const file of msg.files) {
-        if (file.mimetype?.startsWith("image/")) {
-          console.log(`Uploading image to Linear CDN: ${file.name}`);
-          const result = await uploadImageToLinearCdn(
-            file.url_private,
-            file.name,
-            file.mimetype
-          );
-          if (result) {
-            images.push({
-              url: result.url,
-              base64: result.buffer.toString("base64"),
-              contentType: result.contentType,
-            });
-          }
-        }
-      }
-    }
+    const { images, videos } = await prepareMedia(msg.files, msg.ts);
 
     console.log(`\n${"=".repeat(60)}`);
     console.log(`Processing message from ${msg.user}: ${msg.text ? msg.text.substring(0, 100) : "(no text - forwarded message)"}`);
@@ -519,6 +571,7 @@ async function main(): Promise<void> {
       threadTs: msg.ts,
       slackMessageUrl,
       images,
+      videos,
       forwardedMessage,
     });
 
@@ -591,25 +644,7 @@ async function main(): Promise<void> {
     console.log(`Reply: ${replyText?.substring(0, 100) || "(no text)"}`);
     console.log("=".repeat(60));
 
-    const imageUrls: string[] = [];
-    if (files && files.length > 0) {
-      for (const file of files) {
-        if (file.mimetype?.startsWith("image/")) {
-          console.log(`Uploading thread reply image to Linear CDN: ${file.name}`);
-          const result = await uploadImageToLinearCdn(
-            file.url_private,
-            file.name,
-            file.mimetype
-          );
-          if (result) {
-            imageUrls.push(result.url);
-          }
-        }
-      }
-      if (imageUrls.length > 0) {
-        console.log(`Uploaded ${imageUrls.length} images from thread reply`);
-      }
-    }
+    const media = await prepareMedia(files, messageTs);
 
     const threadResult = await app.client.conversations.replies({
       channel,
@@ -632,7 +667,8 @@ async function main(): Promise<void> {
     const threadContext = (threadResult.messages || [])
       .map((m) => {
         const isBot = !!(m as { bot_id?: string }).bot_id;
-        return `[${isBot ? "Bot" : "User"}]: ${m.text || "(no text)"}`;
+        const fileCount = (m.files ?? []).length;
+        return `[${isBot ? "Bot" : "User"}]${fileCount > 0 ? ` [${fileCount} file(s), ts=${m.ts}]` : ""}: ${m.text || "(no text)"}`;
       })
       .join("\n");
 
@@ -647,7 +683,7 @@ async function main(): Promise<void> {
       threadContext,
       isDuplicate,
       isSameReporter,
-      imageUrls,
+      ...media,
     });
   }
 
@@ -674,25 +710,7 @@ async function main(): Promise<void> {
     console.log(`Reply: ${replyText?.substring(0, 100) || "(no text)"}`);
     console.log("=".repeat(60));
 
-    const imageUrls: string[] = [];
-    if (files && files.length > 0) {
-      for (const file of files) {
-        if (file.mimetype?.startsWith("image/")) {
-          console.log(`Uploading orphan thread image to Linear CDN: ${file.name}`);
-          const result = await uploadImageToLinearCdn(
-            file.url_private,
-            file.name,
-            file.mimetype
-          );
-          if (result) {
-            imageUrls.push(result.url);
-          }
-        }
-      }
-      if (imageUrls.length > 0) {
-        console.log(`Uploaded ${imageUrls.length} images from orphan thread`);
-      }
-    }
+    const media = await prepareMedia(files, messageTs);
 
     const threadResult = await app.client.conversations.replies({
       channel,
@@ -713,7 +731,7 @@ async function main(): Promise<void> {
       slackMessageUrl,
       threadContext,
       originalReporterId: threadResult.messages?.[0]?.user,
-      imageUrls,
+      ...media,
     });
 
     console.log(`\nOrphan thread triage result: ${result.action}`);
@@ -758,21 +776,7 @@ async function main(): Promise<void> {
     console.log(`Reply: ${replyText?.substring(0, 100) || "(no text)"}`);
     console.log("=".repeat(60));
 
-    const imageUrls: string[] = [];
-    if (files && files.length > 0) {
-      for (const file of files) {
-        if (file.mimetype?.startsWith("image/")) {
-          const result = await uploadImageToLinearCdn(
-            file.url_private,
-            file.name,
-            file.mimetype
-          );
-          if (result) {
-            imageUrls.push(result.url);
-          }
-        }
-      }
-    }
+    const media = await prepareMedia(files, messageTs);
 
     const threadResult = await app.client.conversations.replies({
       channel,
@@ -791,7 +795,7 @@ async function main(): Promise<void> {
       threadContext,
       originalReporterId: threadResult.messages?.[0]?.user,
       originalContext,
-      imageUrls,
+      ...media,
     });
 
     console.log(`\nDeferred follow-up result: ${result.action}`);
@@ -835,21 +839,7 @@ async function main(): Promise<void> {
     console.log(`Ticket context: ${ticketContext || "none"}`);
     console.log("=".repeat(60));
 
-    const imageUrls: string[] = [];
-    if (files && files.length > 0) {
-      for (const file of files) {
-        if (file.mimetype?.startsWith("image/")) {
-          const result = await uploadImageToLinearCdn(
-            file.url_private,
-            file.name,
-            file.mimetype
-          );
-          if (result) {
-            imageUrls.push(result.url);
-          }
-        }
-      }
-    }
+    const media = await prepareMedia(files, messageTs);
 
     let threadContext = "";
     let originalReporterId: string | undefined;
@@ -872,8 +862,23 @@ async function main(): Promise<void> {
       ticketContext,
       threadContext,
       originalReporterId,
-      imageUrls,
+      ...media,
     });
+
+    // A ticket created by command must be tracked right away, or later untagged replies in the
+    // thread are routed as deferred/orphan replies instead of follow-ups on this ticket.
+    if (result.ticketId && threadTs) {
+      const existing = threadTicketMap.get(threadTs);
+      threadTicketMap.set(threadTs, {
+        ...existing,
+        ticketId: result.ticketId,
+        ticketIdentifier: result.ticketIdentifier || result.ticketId,
+        createdAt: existing?.createdAt ?? Date.now(),
+        isDuplicate: false,
+        isDeferred: false,
+      });
+      console.log(`Thread ${threadTs} now TRACKED to ${result.ticketIdentifier} (created by command)`);
+    }
 
     console.log(`\nDirect command result: ${result.action}`);
     if (result.message) {
@@ -883,11 +888,13 @@ async function main(): Promise<void> {
 
   // Handler for processing edited messages (called from queue)
   async function processEditedMessageHandler(data: Record<string, unknown>): Promise<void> {
-    const { messageTs, newText, previousText, userId } = data as {
+    const { messageTs, newText, previousText, userId, channel, threadTs } = data as {
       messageTs: string;
       newText: string;
       previousText: string;
       userId: string;
+      channel: string;
+      threadTs?: string;
     };
 
     console.log(`\n${"=".repeat(60)}`);
@@ -897,7 +904,7 @@ async function main(): Promise<void> {
     console.log(`New: ${newText.substring(0, 100)}`);
     console.log("=".repeat(60));
 
-    const ticketInfo = messageTicketMap.get(messageTs);
+    const ticketInfo = await getMessageTicketInfo(channel, messageTs, threadTs);
 
     if (!ticketInfo) {
       console.log(`[Edit] Message not tracked (expired or never triaged) - skipping`);
@@ -930,7 +937,7 @@ async function main(): Promise<void> {
 
   // Handler for processing deleted messages (called from queue)
   async function processDeletedMessageHandler(data: Record<string, unknown>): Promise<void> {
-    const { messageTs, channel: _channel, threadTs } = data as {
+    const { messageTs, channel, threadTs } = data as {
       messageTs: string;
       channel: string;
       threadTs?: string;
@@ -940,7 +947,7 @@ async function main(): Promise<void> {
     console.log(`[Delete Handler] Processing deletion for message ${messageTs}`);
     console.log("=".repeat(60));
 
-    const ticketInfo = messageTicketMap.get(messageTs);
+    const ticketInfo = await getMessageTicketInfo(channel, messageTs, threadTs);
 
     if (!ticketInfo) {
       console.log(`[Delete] Message not tracked (expired or never triaged) - skipping`);
@@ -1005,7 +1012,7 @@ async function main(): Promise<void> {
       const isBotMentioned = msg.text?.includes(`<@${botUserId}>`);
 
       if (isBotMentioned) {
-        const ticketInfo = msg.thread_ts ? threadTicketMap.get(msg.thread_ts) : null;
+        const ticketInfo = msg.thread_ts ? await getThreadInfo(msg.channel, msg.thread_ts) : null;
 
         console.log(`Bot @mentioned - queuing direct command (queue size: ${messageQueue.length + 1})`);
         messageQueue.push({
@@ -1025,7 +1032,7 @@ async function main(): Promise<void> {
       }
 
       if (msg.thread_ts && msg.thread_ts !== msg.ts) {
-        const ticketInfo = threadTicketMap.get(msg.thread_ts);
+        const ticketInfo = await getThreadInfo(msg.channel, msg.thread_ts);
 
         if (ticketInfo) {
           if (ticketInfo.isDeferred) {
@@ -1119,6 +1126,7 @@ async function main(): Promise<void> {
           text?: string;
           user?: string;
           bot_id?: string;
+          thread_ts?: string;
         };
         previous_message?: {
           ts?: string;
@@ -1142,6 +1150,7 @@ async function main(): Promise<void> {
           previousText: msg.previous_message.text || "",
           userId: msg.message.user,
           channel: msg.channel,
+          threadTs: msg.message.thread_ts,
         },
       });
       processQueue(app, processNewMessage, processThreadReplyHandler, processOrphanThreadHandler, processDeferredFollowupHandler, processDirectCommandHandler, processEditedMessageHandler, processDeletedMessageHandler);
