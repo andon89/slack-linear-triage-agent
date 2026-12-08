@@ -184,6 +184,16 @@ async function fetchThreadContext(
   }
 }
 
+type ThreadMessage = { user?: string; text?: string; bot_id?: string };
+
+// One line per message, tagged with the author's Slack ID so the agent can credit whoever
+// raised the issue rather than whoever asked it to file the ticket.
+function formatThreadMessages(messages: ThreadMessage[] = []): string {
+  return messages
+    .map((m) => `[${m.bot_id ? "Bot" : m.user ? `<@${m.user}>` : "Unknown"}]: ${m.text || "(no text)"}`)
+    .join("\n");
+}
+
 // Extract Linear ticket info from thread messages (look for bot messages with ticket links)
 function extractTicketFromThread(messages: Array<{ text?: string; bot_id?: string }>): {
   ticketId?: string;
@@ -690,12 +700,7 @@ async function main(): Promise<void> {
       limit: 20,
     });
 
-    const threadContext = (threadResult.messages || [])
-      .map((m) => {
-        const isBot = !!(m as { bot_id?: string }).bot_id;
-        return `[${isBot ? "Bot" : "User"}]: ${m.text || "(no text)"}`;
-      })
-      .join("\n");
+    const threadContext = formatThreadMessages(threadResult.messages);
 
     const slackMessageUrl = `https://slack.com/archives/${channel}/p${messageTs.replace(".", "")}?thread_ts=${threadTs}&cid=${channel}`;
 
@@ -707,6 +712,7 @@ async function main(): Promise<void> {
       messageTs,
       slackMessageUrl,
       threadContext,
+      originalReporterId: threadResult.messages?.[0]?.user,
       imageUrls,
     });
 
@@ -774,12 +780,7 @@ async function main(): Promise<void> {
       limit: 30,
     });
 
-    const threadContext = (threadResult.messages || [])
-      .map((m) => {
-        const isBot = !!(m as { bot_id?: string }).bot_id;
-        return `[${isBot ? "Bot" : "User"}]: ${m.text || "(no text)"}`;
-      })
-      .join("\n");
+    const threadContext = formatThreadMessages(threadResult.messages);
 
     const result = await handleDeferredFollowup({
       replyText: replyText || "",
@@ -788,6 +789,7 @@ async function main(): Promise<void> {
       threadTs,
       messageTs,
       threadContext,
+      originalReporterId: threadResult.messages?.[0]?.user,
       originalContext,
       imageUrls,
     });
@@ -850,18 +852,15 @@ async function main(): Promise<void> {
     }
 
     let threadContext = "";
+    let originalReporterId: string | undefined;
     if (threadTs && threadTs !== messageTs) {
       const threadResult = await app.client.conversations.replies({
         channel,
         ts: threadTs,
         limit: 30,
       });
-      threadContext = (threadResult.messages || [])
-        .map((m) => {
-          const isBot = !!(m as { bot_id?: string }).bot_id;
-          return `[${isBot ? "Bot" : "User"}]: ${m.text || "(no text)"}`;
-        })
-        .join("\n");
+      threadContext = formatThreadMessages(threadResult.messages);
+      originalReporterId = threadResult.messages?.[0]?.user;
     }
 
     const result = await handleDirectCommand({
@@ -872,6 +871,7 @@ async function main(): Promise<void> {
       messageTs,
       ticketContext,
       threadContext,
+      originalReporterId,
       imageUrls,
     });
 
