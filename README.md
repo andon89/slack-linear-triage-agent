@@ -7,11 +7,14 @@ AI-powered Slack-to-Linear triage agent built on the [Claude API](https://platfo
 - **Automatic triage**: Analyzes messages and creates Linear tickets for actionable feedback
 - **Duplicate detection**: Searches existing tickets before creating new ones, links duplicates
 - **Thread tracking**: Follows up on conversations, updates tickets with new context
-- **Vision support**: Analyzes screenshots and uploads images to Linear CDN
+- **Vision support**: Sees screenshots in every flow (new messages, thread replies, commands) and uploads them to Linear CDN
+- **Thread files and video**: Attaches files posted in a thread to the ticket, and can watch screen recordings via sampled frames
+- **Project routing**: Optionally files each ticket into the right project under a Linear initiative, and tags it as a bug, feature request, or improvement
 - **Forwarded messages**: Detects shared messages and attributes to original author
 - **@mention commands**: Manage tickets directly from Slack (close, assign, change priority, etc.)
 - **Edit/delete handling**: Updates tickets when original messages are edited or deleted
-- **Message recovery**: Catches up on missed messages after downtime
+- **Message recovery**: Catches up on missed messages after downtime, and rebuilds thread tracking from Slack after a restart
+- **Reporter attribution**: When someone asks the bot to file a ticket in a thread they didn't start, the ticket credits whoever raised the issue
 
 ## Quick Start
 
@@ -22,6 +25,8 @@ git clone <this-repo>
 cd slack-linear-triage-agent
 npm install
 ```
+
+The video tool (`slack_view_video`) needs `ffmpeg` and `ffprobe` on the PATH (`brew install ffmpeg`). Everything else works without them.
 
 ### 2. Create a Slack app
 
@@ -57,10 +62,11 @@ const config: TriageConfig = {
   linearOrganization: "mycompany",     // Linear org slug
 
   // Optional customization:
-  issueTemplate: { ... },             // Title prefix, labels, state
+  issueTemplate: { ... },             // Bug title prefix, labels per ticket kind, state
   triageRules: { ... },               // What to create/skip/defer
   productContext: "...",               // Extended product context for the AI
   internalEmailDomain: "mycompany.com", // Detect internal vs external users
+  linearInitiativeId: "",              // Route tickets across this initiative's projects (optional)
   model: "claude-opus-5",              // Claude model ID
   effort: "high",                      // Reasoning effort: low | medium | high | xhigh | max
 };
@@ -83,6 +89,7 @@ src/
   agent.ts    -- Agent flows: one Tool Runner loop per Slack event
   tools.ts    -- Slack and Linear tools, plus the RunRecorder that captures what they did
   index.ts    -- Slack event listener and message infrastructure
+  threadState.ts -- Rebuilds which thread maps to which ticket from Slack history after a restart
 scripts/
   smoke.ts    -- End-to-end check with fake Slack/Linear clients
 ```
@@ -92,7 +99,7 @@ scripts/
 The codebase is split into two layers:
 
 - **`config.ts`** (~300 lines): Everything you customize — product name, triage rules, prompt templates, issue template. Edit this file + `.env` to deploy.
-- **`agent.ts`, `tools.ts`, `index.ts`**: Infrastructure you don't touch — tool implementations, message queuing, thread tracking, image uploads, connection management.
+- **`agent.ts`, `tools.ts`, `index.ts`, `threadState.ts`**: Infrastructure you don't touch — tool implementations, message queuing, thread tracking, image uploads, connection management.
 
 ### How it works
 
@@ -132,8 +139,10 @@ The codebase is split into two layers:
 
 | Field | Description | Default |
 |-------|-------------|---------|
-| `issueTemplate.titlePrefix` | Prefix for ticket titles | `""` (none) |
-| `issueTemplate.labelIds` | Linear label UUIDs to auto-apply | `[]` |
+| `issueTemplate.titlePrefix` | Prefix for bug ticket titles | `""` (none) |
+| `issueTemplate.labelIds` | Linear label UUIDs applied to bug tickets | `[]` |
+| `issueTemplate.featureRequestLabelIds` | Linear label UUIDs applied to feature request tickets | `[]` |
+| `issueTemplate.improvementLabelIds` | Linear label UUIDs applied to improvement (polish / UX) tickets | `[]` |
 | `issueTemplate.stateId` | Initial workflow state UUID | `""` (team default) |
 | `issueTemplate.descriptionTemplate` | Markdown template for descriptions | Built-in template |
 | `triageRules.createFor` | What messages create tickets | Bug reports, feature requests, etc. |
@@ -142,6 +151,8 @@ The codebase is split into two layers:
 | `productContext` | Extended product context (markdown) | `""` |
 | `internalEmailDomain` | Email domain for internal users | `""` |
 | `deferMentions` | Slack user IDs @-mentioned when a thread is deferred to the team | `[]` |
+| `linearInitiativeId` | Linear initiative UUID. Its open projects (with descriptions) are loaded at startup and every 30 minutes, and the bot files each ticket into the one that owns the work. Enables the `linear_set_project` tool. | `""` (single project) |
+| `extraSearchProjectIds` | Extra project UUIDs searched for duplicates, e.g. a closed-out project with history | `[]` |
 | `model` | Claude model ID | `"claude-opus-5"` |
 | `effort` | Reasoning effort (`low` to `max`) | `"high"` |
 
@@ -156,7 +167,7 @@ The codebase is split into two layers:
 | `SLACK_CHANNEL_ID` | Channel ID to monitor |
 | `LINEAR_API_KEY` | Linear API key |
 | `LINEAR_TEAM_ID` | Linear team UUID |
-| `LINEAR_PROJECT_ID` | Linear project UUID (optional - without it, tickets have no project and duplicate search covers the whole team) |
+| `LINEAR_PROJECT_ID` | Linear project UUID (optional). Default project for new tickets when `linearInitiativeId` isn't set or the agent doesn't pick one. Without either, tickets have no project and duplicate search covers the whole team |
 
 ## @mention Commands
 
@@ -169,4 +180,8 @@ Users can @mention the bot in any thread to execute commands:
 - **assign to [user]** — Assign to a team member
 - **add/remove label [label]** — Manage labels
 - **link to [ticket]** — Create cross-reference
+- **create a ticket for this** — File a ticket for the thread (credited to whoever started it)
+- **move to [project]** — Move the ticket to another project (with `linearInitiativeId` set)
+- **attach the screenshot / video** — Copy files posted in the thread onto the ticket
+- **watch the video** — Look at sampled frames of a screen recording and describe them
 - **help** — List available commands

@@ -114,6 +114,31 @@ function imageUrlSection(urls: string[] | undefined, heading: string): string {
   return `\n${heading}:\n${urls.map((url, i) => `  ${i + 1}. ${url}`).join("\n")}`;
 }
 
+export interface VideoRef {
+  name: string;
+  messageTs: string;
+}
+
+/** Videos are announced, not shown: the agent pulls frames with slack_view_video only when it needs them. */
+function videoSection(videos: VideoRef[] | undefined): string {
+  if (!videos || videos.length === 0) return "";
+  return `\n\nVideo(s) posted (NOT viewed yet):\n${videos.map((v) => `  - "${v.name}" (message ts ${v.messageTs})`).join("\n")}
+Viewing a video costs money. Only call slack_view_video if the text and screenshots aren't enough to act well, or someone asks you to watch it. Start with the default coarse pass and zoom into a time range only if needed.`;
+}
+
+/** Text prompt plus any images as vision blocks, so the agent can see screenshots in every flow. */
+function withMedia(text: string, media: { images?: TriageImage[]; videos?: VideoRef[] }): string | BetaContentBlockParam[] {
+  const fullText = text + videoSection(media.videos);
+  const imageBlocks: BetaImageBlockParam[] = (media.images ?? [])
+    .filter((img) => isVisionMediaType(img.contentType))
+    .map((img) => ({
+      type: "image",
+      source: { type: "base64", media_type: img.contentType as VisionMediaType, data: img.base64 },
+    }));
+  if (imageBlocks.length === 0) return fullText;
+  return [{ type: "text", text: `${fullText}\n\nThe screenshot(s) are attached below - use them to understand what the user is showing.` }, ...imageBlocks];
+}
+
 const VISION_MEDIA_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"] as const;
 type VisionMediaType = (typeof VISION_MEDIA_TYPES)[number];
 
@@ -138,6 +163,7 @@ export interface TriageInput {
   threadTs: string;
   slackMessageUrl: string;
   images?: TriageImage[];
+  videos?: VideoRef[];
   forwardedMessage?: {
     text: string;
     originalAuthorId?: string;
@@ -218,7 +244,7 @@ ${images.length > 0 ? "The screenshot(s) are attached below - use them to unders
 Analyze and take action. If it's actionable feedback, create a ticket (include the Slack link in the description, and embed any image URLs above as markdown images). If it's not actionable, call no tools.
 When replying in Slack, use the channel and thread_ts provided above.`;
 
-  const content: BetaContentBlockParam[] = [{ type: "text", text: textPrompt }];
+  const content: BetaContentBlockParam[] = [{ type: "text", text: textPrompt + videoSection(input.videos) }];
   for (const img of images) {
     if (!isVisionMediaType(img.contentType)) continue;
     const block: BetaImageBlockParam = {
@@ -241,8 +267,9 @@ When replying in Slack, use the channel and thread_ts provided above.`;
         "linear_add_comment",
         "slack_reply_in_thread",
         "slack_defer_to_team",
+        "slack_view_video",
       ],
-      prompt: content.length > 1 ? content : textPrompt,
+      prompt: content.length > 1 ? content : textPrompt + videoSection(input.videos),
       maxIterations: 12,
     }, recorder);
   } catch (error) {
@@ -295,7 +322,8 @@ export interface OrphanThreadInput {
   messageTs: string;
   slackMessageUrl: string;
   threadContext: string;
-  imageUrls?: string[];
+  images?: TriageImage[];
+  videos?: VideoRef[];
 }
 
 export interface OrphanThreadResult {
@@ -313,7 +341,7 @@ Latest Reply: "${input.replyText}"${reporterAttributionSection(input.originalRep
 Slack Message Link: ${input.slackMessageUrl}
 Slack Channel: ${input.channel}
 Slack Thread TS (for replying): ${input.threadTs}${imageUrlSection(
-    input.imageUrls,
+    input.images?.map((img) => img.url),
     "Image URLs (already uploaded to Linear CDN - include these in the ticket description using ![Screenshot](url))",
   )}
 
@@ -339,8 +367,9 @@ If you take action (update or create), reply in Slack using the channel and thre
         "linear_create_issue",
         "linear_add_comment",
         "slack_reply_in_thread",
+        "slack_view_video",
       ],
-      prompt,
+      prompt: withMedia(prompt, input),
       maxIterations: 12,
     }, recorder);
   } catch (error) {
@@ -373,13 +402,14 @@ export interface ThreadReplyInput {
   threadContext: string;
   isDuplicate: boolean;
   isSameReporter: boolean;
-  imageUrls?: string[];
+  images?: TriageImage[];
+  videos?: VideoRef[];
 }
 
 export async function handleThreadReply(input: ThreadReplyInput): Promise<void> {
   const actionInstruction = input.isSameReporter
     ? "Update the ticket description with this new context (include any images as markdown, and update priority if warranted), then acknowledge in Slack."
-    : "Add a comment to the ticket with this follow-up context (include any images as markdown), then reply in Slack.";
+    : "Keep the ticket accurate: update the title/description if this changes what the ticket is about, otherwise add a comment with the context (include any images as markdown). Then acknowledge in Slack.";
 
   const prompt = `A user replied in a thread about ticket ${input.ticketIdentifier}.
 
@@ -390,7 +420,7 @@ Slack Channel: ${input.channel}
 Slack Thread TS (for replying): ${input.threadTs}
 Reply Message TS (for reactions): ${input.messageTs}
 Same reporter as original: ${input.isSameReporter}${imageUrlSection(
-    input.imageUrls,
+    input.images?.map((img) => img.url),
     "Image URLs (already uploaded to Linear CDN - include these using ![Screenshot](url))",
   )}
 
@@ -407,11 +437,14 @@ ${actionInstruction}`;
         "slack_get_user_info",
         "linear_get_issue",
         "linear_update_issue",
+        "linear_update_title",
+        "linear_set_project",
         "linear_add_comment",
         "slack_reply_in_thread",
         "slack_add_reaction",
+        "slack_view_video",
       ],
-      prompt,
+      prompt: withMedia(prompt, input),
       maxIterations: 8,
     }, new RunRecorder());
   } catch (error) {
@@ -433,7 +466,8 @@ export interface DeferredFollowupInput {
   messageTs: string;
   threadContext: string;
   originalContext?: string;
-  imageUrls?: string[];
+  images?: TriageImage[];
+  videos?: VideoRef[];
 }
 
 export interface DeferredFollowupResult {
@@ -452,7 +486,7 @@ New reply:
 User ID: ${input.userId}
 Reply text: "${input.replyText}"${reporterAttributionSection(input.originalReporterId, input.userId)}
 Slack Channel: ${input.channel}
-Slack Thread TS: ${input.threadTs}${imageUrlSection(input.imageUrls, "Image URLs (already uploaded to Linear CDN)")}
+Slack Thread TS: ${input.threadTs}${imageUrlSection(input.images?.map((img) => img.url), "Image URLs (already uploaded to Linear CDN)")}
 
 Full thread context:
 ${input.threadContext}
@@ -475,8 +509,9 @@ Analyze this reply:
         "linear_create_issue",
         "linear_add_comment",
         "slack_reply_in_thread",
+        "slack_view_video",
       ],
-      prompt,
+      prompt: withMedia(prompt, input),
       maxIterations: 12,
     }, recorder);
   } catch (error) {
@@ -506,12 +541,16 @@ export interface DirectCommandInput {
   messageTs: string;
   ticketContext: string | null;
   threadContext: string;
-  imageUrls?: string[];
+  images?: TriageImage[];
+  videos?: VideoRef[];
 }
 
 export interface DirectCommandResult {
   action: "executed" | "error";
   message: string;
+  /** Set when the command created a ticket, so the thread can be tracked to it. */
+  ticketId?: string;
+  ticketIdentifier?: string;
 }
 
 export async function handleDirectCommand(input: DirectCommandInput): Promise<DirectCommandResult> {
@@ -525,7 +564,7 @@ User ID: ${input.userId}
 Command: "${input.commandText}"${reporterAttributionSection(input.originalReporterId, input.userId)}
 Slack Channel: ${input.channel}
 Slack Thread TS (for replying): ${input.threadTs}
-${ticketContextSection}${imageUrlSection(input.imageUrls, "Image URLs (already uploaded to Linear CDN)")}
+${ticketContextSection}${imageUrlSection(input.images?.map((img) => img.url), "Image URLs (already uploaded to Linear CDN)")}
 
 Thread context (for understanding what's being discussed):
 ${input.threadContext}
@@ -536,6 +575,7 @@ Analyze the command and execute it. Remember:
 - Use slack_reply_in_thread to confirm what you did
 - For "help" commands, list the available commands in a friendly, readable format`;
 
+  const recorder = new RunRecorder();
   try {
     const finalText = await runAgent({
       label: "Command Agent",
@@ -556,11 +596,15 @@ Analyze the command and execute it. Remember:
         "linear_reopen_issue",
         "linear_link_issues",
         "linear_update_title",
+        "linear_set_project",
+        "slack_attach_thread_files",
+        "slack_view_video",
       ],
-      prompt,
+      prompt: withMedia(prompt, input),
       maxIterations: 12,
-    }, new RunRecorder());
-    return { action: "executed", message: finalText };
+    }, recorder);
+    const created = recorder.created[0];
+    return { action: "executed", message: finalText, ticketId: created?.id, ticketIdentifier: created?.identifier };
   } catch (error) {
     console.error("[Command Agent Error]:", error);
     return { action: "error", message: describeError(error) };
@@ -594,7 +638,7 @@ Edited message: "${input.editedText}"
 Analyze the edit and take appropriate action:
 1. Get the current ticket details
 2. If the edit adds significant new information:
-   - For NEW tickets (action: created): Update the description naturally
+   - For NEW tickets (action: created): Rewrite the affected part of the description
    - For DUPLICATE tickets (action: duplicate): Add a clarifying comment with attribution
 3. Update priority if warranted by the edit
 4. For minor edits (typos), optionally add a brief comment or skip`;
