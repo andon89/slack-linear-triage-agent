@@ -248,9 +248,10 @@ function extractTicketFromThread(messages: Array<{ text?: string; bot_id?: strin
   return null;
 }
 
-// Check if a message has the robot_face reaction (from history response data)
-function hasRobotReaction(msg: { reactions?: Array<{ name: string }> }): boolean {
-  return (msg.reactions || []).some((r) => r.name === "robot_face");
+// Check if the bot itself reacted with robot_face (from history response data). Anyone can add
+// the emoji, so only the bot's own reaction counts as the catch-up marker.
+function hasBotRobotReaction(msg: { reactions?: Array<{ name?: string; users?: string[] }> }, botUserId: string): boolean {
+  return (msg.reactions || []).some((r) => r.name === "robot_face" && (r.users || []).includes(botUserId));
 }
 
 // Check if a message should be processed (filters out bots, thread replies, system messages)
@@ -395,11 +396,17 @@ async function main(): Promise<void> {
   await refreshProjectCatalog();
   setInterval(() => void refreshProjectCatalog(), 30 * 60 * 1000).unref();
 
-  // Recover missed messages from downtime (stateless - uses robot_face emoji as marker)
+  // Catch-up limits: how far back to look, and how many missed messages to triage at most.
+  const RECOVERY_LOOKBACK_DAYS = 14;
+  const RECOVERY_MAX_MESSAGES = 10;
+
+  // Recover missed messages from downtime. Stateless: the bot reacts with robot_face to every
+  // message it picks up, so the newest message carrying the bot's own reaction marks where it left off.
+  // Everything newer without the emoji is queued, limited by the lookback window and the cap.
   async function recoverMissedMessages(): Promise<void> {
     console.log("Checking for missed messages...");
 
-    const sevenDaysAgo = (Date.now() / 1000) - (7 * 24 * 60 * 60);
+    const lookbackStart = (Date.now() / 1000) - (RECOVERY_LOOKBACK_DAYS * 24 * 60 * 60);
     const missedMessages: Array<{
       text?: string;
       user?: string;
@@ -411,28 +418,21 @@ async function main(): Promise<void> {
     let cursor: string | undefined;
     let foundLastProcessed = false;
 
+    // History comes newest first: collect until the first message the bot already reacted to.
     outer: do {
       const result = await app.client.conversations.history({
         channel: config.slackChannelId,
-        oldest: sevenDaysAgo.toString(),
+        oldest: lookbackStart.toString(),
         limit: 100,
         cursor,
       });
 
       for (const msg of result.messages || []) {
-        const hasEmoji = hasRobotReaction(msg as { reactions?: Array<{ name: string }> });
-        const hasBotReply = ((msg as { reply_users?: string[] }).reply_users || []).includes(botUserId!);
-
-        if (hasEmoji && hasBotReply) {
-          // Reliable watermark — emoji AND bot reply means fully processed
+        if (hasBotRobotReaction(msg as { reactions?: Array<{ name?: string; users?: string[] }> }, botUserId!)) {
           foundLastProcessed = true;
           break outer;
         }
-
         if (!isProcessableMessage(msg as Parameters<typeof isProcessableMessage>[0])) continue;
-
-        // Messages with emoji but no bot reply were partially processed (crash after emoji, before reply)
-        // Include them for reprocessing
         missedMessages.push(msg as typeof missedMessages[0]);
       }
 
@@ -440,14 +440,18 @@ async function main(): Promise<void> {
       if (cursor) await new Promise((r) => setTimeout(r, 200));
     } while (cursor);
 
-    if (!foundLastProcessed && missedMessages.length > 0) {
-      console.log("First run detected - skipping historical recovery to avoid flooding");
-      return;
-    }
-
     if (missedMessages.length === 0) {
       console.log("No missed messages to recover");
       return;
+    }
+
+    if (!foundLastProcessed) {
+      console.log(`No robot_face marker in the last ${RECOVERY_LOOKBACK_DAYS} days - catching up on that window only`);
+    }
+
+    if (missedMessages.length > RECOVERY_MAX_MESSAGES) {
+      const dropped = missedMessages.splice(RECOVERY_MAX_MESSAGES);
+      console.log(`Skipping ${dropped.length} older missed message(s) beyond the cap of ${RECOVERY_MAX_MESSAGES}: ${dropped.map((m) => m.ts).join(", ")}`);
     }
 
     missedMessages.reverse();
@@ -463,6 +467,7 @@ async function main(): Promise<void> {
           channel: msg.channel || config.slackChannelId,
           files: msg.files,
           attachments: msg.attachments,
+          recovered: true,
         },
       });
     }
@@ -492,6 +497,8 @@ async function main(): Promise<void> {
         footer?: string;
         ts?: string;
       }>;
+      /** Set when picked up by recoverMissedMessages: people may have replied while the bot was down. */
+      recovered?: boolean;
     };
 
     app.client.reactions.add({
@@ -564,6 +571,22 @@ async function main(): Promise<void> {
     }
     console.log("=".repeat(60));
 
+    // A message caught up after downtime may already have answers in its thread. Read them at
+    // processing time (not recovery time) so replies posted while the queue drained count too.
+    let existingReplies: string | undefined;
+    if (msg.recovered) {
+      try {
+        const threadResult = await app.client.conversations.replies({ channel: msg.channel, ts: msg.ts, limit: 50 });
+        const replies = (threadResult.messages || []).filter((m) => m.ts !== msg.ts);
+        if (replies.length > 0) {
+          existingReplies = formatThreadMessages(replies as ThreadMessage[]);
+          console.log(`Recovered message already has ${replies.length} thread repl(ies) - passing them to triage`);
+        }
+      } catch (error) {
+        console.error(`[Recovery] Could not read replies for ${msg.ts}:`, error);
+      }
+    }
+
     const result = await triageMessage({
       messageText: msg.text,
       userId: msg.user,
@@ -573,6 +596,7 @@ async function main(): Promise<void> {
       images,
       videos,
       forwardedMessage,
+      existingReplies,
     });
 
     console.log(`\nTriage result: ${result.action}`);

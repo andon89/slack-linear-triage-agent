@@ -98,7 +98,7 @@ Optional: `issueTemplate` (titlePrefix, labelIds, stateId, descriptionTemplate),
 1. `npm run typecheck` and `npm run smoke` after changes to tools or prompts (smoke uses fake Slack/Linear and the real Claude API)
 2. `npm run dev` in a background process; kill and restart after code changes (tsx doesn't hot-reload)
 3. Monitor stdout for `[Triage Agent]`, `[Followup Agent]`, `[Command Agent]` etc. prefixed logs - each tool call and the per-run token/cache usage are logged
-4. Message recovery on startup uses `robot_face` emoji as a marker — first run skips historical recovery
+4. Message recovery on startup uses the bot's own `robot_face` reaction as a marker: it triages unreacted messages newer than the last one it reacted to, looking back 14 days and keeping at most the newest 10. Caught-up messages get their existing thread replies, so the bot stays quiet when someone already answered
 
 ## Common Issues
 

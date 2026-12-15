@@ -179,6 +179,7 @@ Don't create a ticket in this case.
 ${createRules}
 - SKIP (call no tools, just state your reason in one line):
 ${skipRules}
+- ANSWER (reply, no ticket): how-to or setup questions that the product context answers directly, such as which settings or feature flags turn a feature on. Reply with slack_reply_in_thread using only what the product context says. If it only partly answers the question, DEFER instead.
 - DEFER (let team respond): roadmap questions and requests needing a team decision - see "When to DEFER" below. Always defer with the slack_defer_to_team tool, never slack_reply_in_thread.
 ${deferSection}
 ## Forwarded Messages
