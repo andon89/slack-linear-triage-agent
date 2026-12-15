@@ -172,6 +172,8 @@ export interface TriageInput {
     threadContext?: string[];
     threadContextError?: string;
   };
+  /** Replies already in the message's thread (set when catching up on a message posted while the bot was down). */
+  existingReplies?: string;
 }
 
 export type TriageAction = "created" | "duplicate" | "skipped" | "deferred" | "error";
@@ -229,6 +231,19 @@ For forwarded messages:
 - Note in the description that this was forwarded feedback`;
   }
 
+  const existingRepliesSection = input.existingReplies
+    ? `
+
+## EXISTING THREAD REPLIES
+You were offline when this message was posted. People have already replied in its thread:
+${input.existingReplies}
+
+Read these before acting:
+- If the replies already answer the question or resolve the request, call no tools. Don't reply, don't defer, don't file a ticket.
+- If something is still open (an unanswered question, a bug or request nobody has filed or acknowledged), act on that part only, and don't repeat what's already been said.
+- If a reply already links a Linear ticket for this, it's handled. Call no tools.`
+    : "";
+
   const textPrompt = `New message in ${config.slackChannelName}:
 User ID: ${input.userId}
 Message: "${input.messageText}"
@@ -237,7 +252,7 @@ Slack Channel: ${input.channel}
 Slack Thread TS: ${input.threadTs}${imageUrlSection(
     images.map((img) => img.url),
     "Image URLs (already uploaded to Linear CDN - embed them in the ticket description with ![Screenshot](url))",
-  )}${forwardedSection}
+  )}${forwardedSection}${existingRepliesSection}
 
 ${images.length > 0 ? "The screenshot(s) are attached below - use them to understand what the user is showing." : ""}
 
