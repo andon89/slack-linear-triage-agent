@@ -1029,11 +1029,13 @@ async function main(): Promise<void> {
 
       const hasContent = msg.text || (msg.attachments && msg.attachments.length > 0) || (msg.files && msg.files.length > 0);
       if (!hasContent || !msg.user || !msg.ts || !msg.channel) return;
-      if (msg.channel !== config.slackChannelId) return;
       if (msg.bot_id) return;
       if (msg.subtype && msg.subtype !== "file_share") return;
 
       const isBotMentioned = msg.text?.includes(`<@${botUserId}>`);
+      // The monitored channel gets full triage. In any other channel the bot was added to,
+      // it acts only when @mentioned.
+      if (msg.channel !== config.slackChannelId && !isBotMentioned) return;
 
       if (isBotMentioned) {
         const ticketInfo = msg.thread_ts ? await getThreadInfo(msg.channel, msg.thread_ts) : null;
@@ -1224,7 +1226,7 @@ async function main(): Promise<void> {
 
   await app.start();
   console.log(`\n${appConfig.productName} Triage Agent is running!`);
-  console.log(`Listening for messages in channel: ${config.slackChannelId}`);
+  console.log(`Listening for messages in channel: ${config.slackChannelId} (and @mentions in other channels the bot is in)`);
 
   if (!signalHandlersRegistered) {
     signalHandlersRegistered = true;
