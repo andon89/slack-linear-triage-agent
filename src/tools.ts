@@ -148,12 +148,12 @@ const FFMPEG_TIMEOUT_MS = 60_000;
 
 /**
  * Thread-reading tools take channel from the model, so a crafted message could point them at
- * another channel the bot is in. Only the monitored channel is allowed, plus the channel the
- * current run was triggered from (an @mention in another channel).
+ * another channel the bot is in. Only the channel the run came from is allowed: the channel of
+ * an @mention, otherwise the monitored channel.
  */
 function assertAllowedChannel(channel: string, sourceChannel?: string): void {
-  if (channel === process.env.SLACK_CHANNEL_ID || (sourceChannel && channel === sourceChannel)) return;
-  throw new Error("Can only read files from the monitored channel or the channel the request came from");
+  const allowed = sourceChannel ?? process.env.SLACK_CHANNEL_ID;
+  if (!allowed || channel !== allowed) throw new Error("Can only read files from the channel this request came from");
 }
 
 /**

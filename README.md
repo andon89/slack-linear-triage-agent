@@ -11,7 +11,7 @@ AI-powered Slack-to-Linear triage agent built on the [Claude API](https://platfo
 - **Thread files and video**: Attaches files posted in a thread to the ticket, and can watch screen recordings via sampled frames
 - **Project routing**: Optionally files each ticket into the right project under a Linear initiative, and tags it as a bug, feature request, or improvement
 - **Forwarded messages**: Detects shared messages and attributes to original author
-- **@mention commands**: Manage tickets directly from Slack (close, assign, change priority, etc.). Add the bot to other channels and it acts there only when @mentioned
+- **@mention commands**: Manage tickets directly from Slack (close, assign, change priority, etc.). Add the bot to other channels and it acts there only when @mentioned by an internal user (requires `internalEmailDomain`)
 - **Edit/delete handling**: Updates tickets when original messages are edited or deleted
 - **Message recovery**: Catches up on missed messages after downtime, and rebuilds thread tracking from Slack after a restart
 - **Reporter attribution**: When someone asks the bot to file a ticket in a thread they didn't start, the ticket credits whoever raised the issue
@@ -149,7 +149,7 @@ The codebase is split into two layers:
 | `triageRules.skipFor` | What messages to skip | Thanks, ok, +1, casual chat |
 | `triageRules.deferFor` | What to defer to team | `[]` (nothing deferred) |
 | `productContext` | Extended product context (markdown) | `""` |
-| `internalEmailDomain` | Email domain for internal users | `""` |
+| `internalEmailDomain` | Email domain for internal users. Also required for @mentions outside the monitored channel | `""` |
 | `deferMentions` | Slack user IDs @-mentioned when a thread is deferred to the team | `[]` |
 | `linearInitiativeId` | Linear initiative UUID. Its open projects (with descriptions) are loaded at startup and every 30 minutes, and the bot files each ticket into the one that owns the work. Enables the `linear_set_project` tool. | `""` (single project) |
 | `extraSearchProjectIds` | Extra project UUIDs searched for duplicates, e.g. a closed-out project with history | `[]` |

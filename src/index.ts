@@ -339,6 +339,22 @@ async function main(): Promise<void> {
     }
   }
 
+  /** True when the Slack user's email is on the internal domain. Fails closed if the lookup fails. */
+  async function isInternalUser(userId: string): Promise<boolean> {
+    const domain = appConfig.internalEmailDomain;
+    if (!domain) return false;
+    try {
+      const info = await app.client.users.info({ user: userId });
+      const user = info.user;
+      if (!user || user.deleted || user.is_restricted || user.is_ultra_restricted) return false; // guests
+      const email = user.profile?.email?.toLowerCase();
+      return !!email && email.endsWith(`@${domain.toLowerCase()}`);
+    } catch (error) {
+      console.error(`[Auth] Could not look up user ${userId}:`, error);
+      return false;
+    }
+  }
+
   /** Edit/delete lookup: falls back to the thread state when the message was triaged before a restart. */
   async function getMessageTicketInfo(channel: string, messageTs: string, threadTs: string | undefined) {
     const cached = messageTicketMap.get(messageTs);
@@ -1034,8 +1050,15 @@ async function main(): Promise<void> {
 
       const isBotMentioned = msg.text?.includes(`<@${botUserId}>`);
       // The monitored channel gets full triage. In any other channel the bot was added to,
-      // it acts only when @mentioned.
-      if (msg.channel !== config.slackChannelId && !isBotMentioned) return;
+      // it acts only when @mentioned, and only for internal users: other channels can include
+      // people outside the company (e.g. Slack Connect), and commands can change tickets.
+      if (msg.channel !== config.slackChannelId) {
+        if (!isBotMentioned) return;
+        if (!(await isInternalUser(msg.user))) {
+          console.log(`Ignoring @mention from non-internal user ${msg.user} in ${msg.channel}`);
+          return;
+        }
+      }
 
       if (isBotMentioned) {
         const ticketInfo = msg.thread_ts ? await getThreadInfo(msg.channel, msg.thread_ts) : null;
