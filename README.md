@@ -11,7 +11,7 @@ AI-powered Slack-to-Linear triage agent built on the [Claude API](https://platfo
 - **Thread files and video**: Attaches files posted in a thread to the ticket, and can watch screen recordings via sampled frames
 - **Project routing**: Optionally files each ticket into the right project under a Linear initiative, and tags it as a bug, feature request, or improvement
 - **Forwarded messages**: Detects shared messages and attributes to original author
-- **@mention commands**: Manage tickets directly from Slack (close, assign, change priority, etc.)
+- **@mention commands**: Manage tickets directly from Slack (close, assign, change priority, etc.). Add the bot to other channels and it acts there only when @mentioned
 - **Edit/delete handling**: Updates tickets when original messages are edited or deleted
 - **Message recovery**: Catches up on missed messages after downtime, and rebuilds thread tracking from Slack after a restart
 - **Reporter attribution**: When someone asks the bot to file a ticket in a thread they didn't start, the ticket credits whoever raised the issue

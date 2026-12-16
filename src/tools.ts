@@ -148,11 +148,12 @@ const FFMPEG_TIMEOUT_MS = 60_000;
 
 /**
  * Thread-reading tools take channel from the model, so a crafted message could point them at
- * another channel the bot is in. Only the monitored channel is allowed.
+ * another channel the bot is in. Only the monitored channel is allowed, plus the channel the
+ * current run was triggered from (an @mention in another channel).
  */
-function assertMonitoredChannel(channel: string): void {
-  const allowed = process.env.SLACK_CHANNEL_ID;
-  if (!allowed || channel !== allowed) throw new Error("Can only read files from the monitored feedback channel");
+function assertAllowedChannel(channel: string, sourceChannel?: string): void {
+  if (channel === process.env.SLACK_CHANNEL_ID || (sourceChannel && channel === sourceChannel)) return;
+  throw new Error("Can only read files from the monitored channel or the channel the request came from");
 }
 
 /**
@@ -173,7 +174,7 @@ type TicketKind = z.infer<typeof ticketKind>;
 const issueIdArg = z.string().describe("Linear issue UUID or identifier (e.g. ENG-123)");
 
 /** All tools, keyed by name. Each agent flow picks the subset it needs. */
-export function createTools(recorder: RunRecorder) {
+export function createTools(recorder: RunRecorder, sourceChannel?: string) {
   const { issueTemplate } = config;
 
   const slack_get_user_info = betaZodTool({
@@ -596,7 +597,7 @@ export function createTools(recorder: RunRecorder) {
       placement: z.enum(["comment", "description"]).default("comment"),
     }),
     run: async ({ issueId, channel, threadTs, messageTs, placement }) => {
-      assertMonitoredChannel(channel);
+      assertAllowedChannel(channel, sourceChannel);
       const { slack, linear } = requireDeps();
       const replies = await slack.conversations.replies({ channel, ts: threadTs, limit: 100 });
       const files = (replies.messages ?? [])
@@ -648,7 +649,7 @@ export function createTools(recorder: RunRecorder) {
       frames: z.number().int().min(1).max(10).default(6).describe("Frames to sample evenly across the range"),
     }),
     run: async ({ channel, threadTs, messageTs, fileName, startSec, endSec, frames }) => {
-      assertMonitoredChannel(channel);
+      assertAllowedChannel(channel, sourceChannel);
       const { slack, slackBotToken } = requireDeps();
       const replies = await slack.conversations.replies({ channel, ts: threadTs, limit: 100 });
       const videos = (replies.messages ?? [])

@@ -43,6 +43,8 @@ interface RunOptions {
   prompt: string | BetaContentBlockParam[];
   maxIterations: number;
   effort?: typeof config.effort;
+  /** Channel the triggering message came from. File tools may read it as well as the monitored channel. */
+  sourceChannel?: string;
 }
 
 /**
@@ -51,7 +53,7 @@ interface RunOptions {
  * which the caller owns so those effects survive an API error mid-run.
  */
 async function runAgent(opts: RunOptions, recorder: RunRecorder): Promise<string> {
-  const allTools = createTools(recorder);
+  const allTools = createTools(recorder, opts.sourceChannel);
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
   const runner = client.beta.messages.toolRunner({
@@ -617,6 +619,7 @@ Analyze the command and execute it. Remember:
       ],
       prompt: withMedia(prompt, input),
       maxIterations: 12,
+      sourceChannel: input.channel,
     }, recorder);
     const created = recorder.created[0];
     return { action: "executed", message: finalText, ticketId: created?.id, ticketIdentifier: created?.identifier };
